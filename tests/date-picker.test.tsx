@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ThemeProvider, createTheme } from "@mui/material";
 import { bn } from "date-fns/locale";
 import {
@@ -192,6 +192,172 @@ describe("range mode", () => {
     const [start, end] = onChange.mock.calls[0][0] as DateRangeValue;
     expect(start?.toDateString()).toBe(jan(10).toDateString());
     expect(end?.toDateString()).toBe(jan(12).toDateString());
+  });
+});
+
+describe("visual QA regressions", () => {
+  const nonPassiveDays = () =>
+    document.querySelectorAll(".rdrDay:not(.rdrDayPassive)");
+
+  it("empty range renders no in-range/edge days, then selection works", () => {
+    const { input, onChange } = renderPicker({ value: [null, null] });
+    open(input);
+    expect(document.querySelectorAll(".rdrInRange")).toHaveLength(0);
+    expect(document.querySelectorAll(".rdrStartEdge")).toHaveLength(0);
+    expect(document.querySelectorAll(".rdrEndEdge")).toHaveLength(0);
+    // Apply on empty still commits [null, null].
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onChange).toHaveBeenCalledWith([null, null]);
+  });
+
+  it("empty calendar does not jump to the sentinel on re-render / arrow nav", () => {
+    const now = new Date();
+    const min = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const max = new Date(now.getFullYear(), now.getMonth() + 2, 0);
+    const { input, rerender, onChange } = renderPicker({
+      value: [null, null],
+      minDate: min,
+      maxDate: max,
+    });
+    open(input);
+    rerender(
+      <ThemeProvider theme={theme}>
+        <XubsDatePicker
+          title="Select date range"
+          value={[null, null]}
+          minDate={min}
+          maxDate={max}
+          onChange={onChange}
+        />
+      </ThemeProvider>,
+    );
+    // Still showing the current month/year, not the 1900 sentinel.
+    expect(document.querySelector(".rdrMonthAndYearPickers")?.textContent).toContain(
+      String(now.getFullYear()),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Next month" }));
+    const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    expect(nonPassiveDays()).toHaveLength(
+      new Date(nextMonth.getFullYear(), nextMonth.getMonth() + 1, 0).getDate(),
+    );
+    // Some days enabled (not the all-disabled sentinel month).
+    expect(
+      document.querySelectorAll(".rdrDayDisabled:not(.rdrDayPassive)").length,
+    ).toBeLessThan(nonPassiveDays().length);
+  });
+
+  it("picking two days from empty commits, reopening highlights the range", () => {
+    const { input, onChange, rerender } = renderPicker({
+      value: [null, null],
+    });
+    open(input);
+    clickDay(10);
+    clickDay(15);
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    const [start, end] = onChange.mock.calls[0][0] as DateRangeValue;
+    expect(start?.getDate()).toBe(10);
+    expect(end?.getDate()).toBe(15);
+    rerender(
+      <ThemeProvider theme={theme}>
+        <XubsDatePicker
+          title="Select date range"
+          value={[start, end]}
+          onChange={onChange}
+        />
+      </ThemeProvider>,
+    );
+    open(input);
+    expect(
+      document.querySelectorAll(".rdrInRange").length,
+    ).toBeGreaterThan(0);
+    expect(document.querySelectorAll(".rdrStartEdge")).toHaveLength(1);
+    expect(document.querySelectorAll(".rdrEndEdge")).toHaveLength(1);
+  });
+
+  it("Reset clears the highlight and shows the current month", () => {
+    const { input } = renderPicker({ value: [jan(10), jan(15)] });
+    open(input);
+    expect(document.querySelectorAll(".rdrInRange").length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(document.querySelectorAll(".rdrInRange")).toHaveLength(0);
+    expect(document.querySelectorAll(".rdrStartEdge")).toHaveLength(0);
+    const now = new Date();
+    const daysThisMonth = new Date(
+      now.getFullYear(),
+      now.getMonth() + 1,
+      0,
+    ).getDate();
+    expect(nonPassiveDays()).toHaveLength(daysThisMonth);
+  });
+
+  it("month jump actually moves the rendered calendar", () => {
+    const { input } = renderPicker({ value: [jan(10), jan(12)] });
+    open(input);
+    expect(nonPassiveDays()).toHaveLength(31); // January
+    fireEvent.click(screen.getByRole("button", { name: /Select month/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "February" }));
+    expect(nonPassiveDays()).toHaveLength(28); // February 2026
+    expect(
+      screen.getByRole("button", { name: /Select month: February/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("year jump actually moves the rendered calendar", () => {
+    const { input } = renderPicker({
+      value: [new Date(2026, 1, 10), new Date(2026, 1, 12)],
+    });
+    open(input);
+    expect(nonPassiveDays()).toHaveLength(28); // February 2026
+    fireEvent.click(screen.getByRole("button", { name: /Select year/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "2024" }));
+    expect(nonPassiveDays()).toHaveLength(29); // February 2024 (leap year)
+  });
+
+  it("month-year empty state highlights nothing until picked", () => {
+    const { input } = renderPicker({ mode: "month-year", value: [null, null] });
+    open(input);
+    const pressed = screen
+      .getAllByRole("button")
+      .filter((b) => b.getAttribute("aria-pressed") === "true");
+    expect(pressed).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "March" }));
+    expect(screen.getByRole("button", { name: "March" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("exactly one day cell is in the tab order; arrows move focus", async () => {
+    const { input } = renderPicker({ value: [jan(10), jan(12)] });
+    open(input);
+    // Roving tabindex is applied via MutationObserver once the Popover
+    // mounts its children.
+    await waitFor(() => {
+      const tabbable = Array.from(nonPassiveDays()).filter(
+        (c) => (c as HTMLElement).tabIndex >= 0,
+      );
+      expect(tabbable).toHaveLength(1);
+    });
+    const tabbable = Array.from(nonPassiveDays()).filter(
+      (c) => (c as HTMLElement).tabIndex >= 0,
+    );
+    const roving = tabbable[0] as HTMLElement;
+    expect(roving.getAttribute("aria-label")).toContain("10 January 2026");
+    act(() => roving.focus());
+    act(() => fireEvent.keyDown(roving, { key: "ArrowRight" }));
+    expect(document.activeElement?.getAttribute("aria-label")).toContain(
+      "11 January 2026",
+    );
+    act(() =>
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" }),
+    );
+    expect(document.activeElement?.getAttribute("aria-label")).toContain(
+      "18 January 2026",
+    );
+    const stillTabbable = Array.from(nonPassiveDays()).filter(
+      (c) => (c as HTMLElement).tabIndex >= 0,
+    );
+    expect(stillTabbable).toHaveLength(1);
   });
 });
 

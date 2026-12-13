@@ -22,7 +22,14 @@ import {
   type RangeKeyDict,
   type StaticRange,
 } from "react-date-range";
-import { endOfMonth, format, startOfMonth, type Locale } from "date-fns";
+import {
+  addDays,
+  endOfMonth,
+  format,
+  startOfMonth,
+  startOfWeek,
+  type Locale,
+} from "date-fns";
 
 import { createDefaultPresets, type DateRangePreset } from "./presets";
 import {
@@ -131,6 +138,18 @@ function CalendarIcon() {
 
 const EMPTY: DateRangeValue = [null, null];
 
+/**
+ * react-date-range treats an undefined start/end as an open interval, so an
+ * empty selection would render every day as in-range. Passing a sentinel
+ * range far outside any navigable month renders no selection at all, while
+ * still giving the library a range object to start a selection from (an
+ * empty `ranges` array would make day clicks no-ops). The sentinel is only
+ * ever passed to the calendar for display; pending/committed state stays
+ * genuinely empty, and the calendar is remounted (see `calendarKey`) whenever
+ * the shown month must move, so the sentinel never becomes the focused date.
+ */
+const EMPTY_SENTINEL = new Date(1900, 0, 1);
+
 function toRange(value: DateRangeValue): Range[] {
   return [
     {
@@ -138,6 +157,13 @@ function toRange(value: DateRangeValue): Range[] {
       endDate: value[1] ?? undefined,
       key: "selection",
     },
+  ];
+}
+
+function toDisplayRange(value: Range[]): Range[] {
+  if (value[0]?.startDate || value[0]?.endDate) return value;
+  return [
+    { startDate: EMPTY_SENTINEL, endDate: EMPTY_SENTINEL, key: "selection" },
   ];
 }
 
@@ -192,7 +218,127 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
   const [currentMonth, setCurrentMonth] = React.useState<Date>(
     () => committed[0] ?? new Date(),
   );
+  /**
+   * react-date-range only reads `shownDate` on mount; changing it later does
+   * not move the calendar. Bumping this key remounts the calendar with the
+   * new `shownDate` for month/year jumps and Reset. Ordinary selection and
+   * prev/next-arrow navigation do not remount, so drag/focus state survives.
+   */
+  const [calendarKey, setCalendarKey] = React.useState(0);
   const open = Boolean(anchorEl);
+
+  /**
+   * Roving tabindex for day cells: react-date-range renders every day as a
+   * tabbable button (31+ tab stops). Keep exactly one day in the tab order
+   * (focused day, else selection start, else today, else first enabled day)
+   * and let arrow keys move within the grid (see handleCalendarKeyDown).
+   * Also give each day a full-date aria-label instead of a bare number.
+   * The MUI Popover mounts its children after this effect first runs, so a
+   * MutationObserver (childList only; our own attribute writes don't retrigger
+   * it) reapplies this when day cells appear or are replaced. React does not
+   * reset tabIndex/aria-label it did not set itself.
+   */
+  React.useEffect(() => {
+    if (!open) return;
+    const apply = () => {
+      const root = document.getElementById(popoverId);
+      if (!root) return;
+      const cells = Array.from(root.querySelectorAll<HTMLElement>(".rdrDay"));
+      if (cells.length === 0) return;
+      const firstCellDate = startOfWeek(startOfMonth(currentMonth), {
+        locale,
+        ...(weekStartsOn !== undefined ? { weekStartsOn } : {}),
+      });
+      cells.forEach((cell, i) => {
+        const date = addDays(firstCellDate, i);
+        const label = cell.querySelector(".rdrDayNumber span")?.textContent;
+        if (label === String(date.getDate())) {
+          const selected = cell.querySelector(
+            ".rdrStartEdge, .rdrEndEdge, .rdrInRange",
+          );
+          cell.setAttribute(
+            "aria-label",
+            format(date, "d MMMM yyyy", { locale }) +
+              (selected ? ", selected" : ""),
+          );
+        }
+      });
+      const enabled = cells.filter(
+        (c) =>
+          !c.classList.contains("rdrDayPassive") &&
+          !c.classList.contains("rdrDayDisabled"),
+      );
+      if (enabled.length === 0) return;
+      const focused = enabled.find((c) => c === document.activeElement);
+      const roving =
+        focused ??
+        enabled.find((c) => c.querySelector(".rdrStartEdge")) ??
+        enabled.find((c) => c.classList.contains("rdrDayToday")) ??
+        enabled[0];
+      cells.forEach((c) => {
+        c.tabIndex = c === roving ? 0 : -1;
+      });
+    };
+    apply();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(apply);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [open, currentMonth, pending, locale, weekStartsOn, popoverId]);
+
+  const handleCalendarKeyDown = (e: React.KeyboardEvent) => {
+    const target = (e.target as HTMLElement).closest<HTMLElement>(".rdrDay");
+    const root = document.getElementById(popoverId);
+    if (!target || !root) return;
+    if (e.key === " ") {
+      // DayCell selects on keydown/keyup; just stop page scroll.
+      e.preventDefault();
+      return;
+    }
+    const steps: Record<string, number> = {
+      ArrowLeft: -1,
+      ArrowRight: 1,
+      ArrowUp: -7,
+      ArrowDown: 7,
+    };
+    const step = steps[e.key];
+    if (step === undefined && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault();
+    const enabled = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        ".rdrDay:not(.rdrDayPassive):not(.rdrDayDisabled)",
+      ),
+    );
+    const index = enabled.indexOf(target);
+    if (index === -1) return;
+    let nextIndex: number;
+    if (e.key === "Home") nextIndex = 0;
+    else if (e.key === "End") nextIndex = enabled.length - 1;
+    else {
+      // Step in calendar days, skipping disabled days.
+      const all = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          ".rdrDay:not(.rdrDayPassive)",
+        ),
+      );
+      let i = all.indexOf(target) + step;
+      while (
+        i >= 0 &&
+        i < all.length &&
+        all[i].classList.contains("rdrDayDisabled")
+      ) {
+        i += step > 0 ? 1 : -1;
+      }
+      if (i < 0 || i >= all.length) return;
+      nextIndex = enabled.indexOf(all[i]);
+      if (nextIndex === -1) return;
+    }
+    const next = enabled[nextIndex];
+    enabled.forEach((c) => {
+      c.tabIndex = c === next ? 0 : -1;
+    });
+    next.focus();
+  };
 
   const months = React.useMemo(
     () =>
@@ -234,6 +380,11 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
     }));
   }, [presets]);
 
+  // Memoized: react-date-range refocuses on every `ranges` identity change,
+  // and the empty sentinel must never become its focused date on a mere
+  // parent re-render.
+  const displayRanges = React.useMemo(() => toDisplayRange(pending), [pending]);
+
   const displayValue = formatDateRangeValue(committed, {
     mode,
     dateFormat,
@@ -256,6 +407,7 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
     setCurrentMonth(
       clampDate(committed[0] ?? new Date(), minDate, maxDate),
     );
+    setCalendarKey((k) => k + 1);
     setAnchorEl(target);
     onOpen?.();
   };
@@ -300,6 +452,7 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
       selectMonthYear(year, month);
     } else {
       // Navigation only: jumping months must not change the selection.
+      // Remount so react-date-range actually shows the jumped-to month.
       setCurrentMonth(
         clampDate(
           new Date(currentMonth.getFullYear(), month, 1),
@@ -307,6 +460,7 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
           maxDate,
         ),
       );
+      setCalendarKey((k) => k + 1);
     }
   };
 
@@ -319,12 +473,16 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
       setCurrentMonth(
         clampDate(new Date(year, currentMonth.getMonth(), 1), minDate, maxDate),
       );
+      setCalendarKey((k) => k + 1);
     }
   };
 
   const handleReset = () => {
     setPending(toRange(EMPTY));
     setCurrentMonth(clampDate(new Date(), minDate, maxDate));
+    // Remount: empty display range is a sentinel (see EMPTY_SENTINEL), so the
+    // calendar must re-read shownDate instead of focusing the sentinel.
+    setCalendarKey((k) => k + 1);
   };
 
   const handleApply = () => {
@@ -344,6 +502,9 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
     return false;
   };
 
+  // Navigation context falls back to the current month, but nothing is
+  // highlighted as selected until a pending selection actually exists.
+  const hasPendingSelection = Boolean(pending[0]?.startDate);
   const selectedMonth = (pending[0]?.startDate ?? currentMonth).getMonth();
   const selectedYear = (pending[0]?.startDate ?? currentMonth).getFullYear();
   const showPresets = mode === "range" && presets !== false;
@@ -410,6 +571,7 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
         transformOrigin={{ vertical: "top", horizontal: "left" }}
         PaperProps={{
           role: "dialog",
+          onKeyDown: handleCalendarKeyDown,
           "aria-label": ariaLabel ?? label ?? placeholder ?? title ?? "Select date",
           sx: {
             position: "relative",
@@ -418,6 +580,11 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
             backgroundColor: alpha(theme.palette.background.default, 0.9),
             borderRadius: 1,
             boxShadow: theme.shadows[8],
+            // min-content, not fit-content: the day grid's max-content width
+            // is every day on one line, which stretched the popover to the
+            // full viewport. min-content is driven by the fixed-width
+            // calendar (27.667em) and preset sidebar.
+            width: "min-content",
             maxWidth: "calc(100vw - 16px)",
             maxHeight: "calc(100dvh - 16px)",
           },
@@ -449,8 +616,12 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
             borderRadius: 1,
             border: `1px solid ${theme.palette.divider}`,
             overflow: "auto",
+            width: "min-content",
             maxWidth: "calc(100vw - 16px)",
             maxHeight: "calc(100dvh - 16px)",
+            // The custom month/year jump header above replaces the
+            // calendar's own "December 2026" title; keep only prev/next.
+            "& .rdrMonthAndYearPickers": { display: "none" },
             "& .rdrMonthAndYearWrapper, & .rdrMonths, & .rdrCalendarWrapper, & .rdrDefinedRangesWrapper, & .rdrStaticRange":
               {
                 backgroundColor: "transparent!important",
@@ -458,26 +629,50 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
               },
             "& .rdrDefinedRangesWrapper": {
               borderColor: `${theme.palette.divider}!important`,
-              height: "100%!important",
               ...(isSmallScreen
-                ? { width: "100%!important", borderRight: "none!important" }
+                ? {
+                    width: "100%!important",
+                    height: "auto!important",
+                    borderRight: "none!important",
+                    borderBottom: `1px solid ${theme.palette.divider}!important`,
+                  }
+                : { height: "100%!important" }),
+            },
+            // NOTE: keep each selector in a single sx key — a duplicate
+            // "& .rdrStaticRange" key silently overwrote the mobile flex
+            // rule, stacking presets as full-width rows.
+            "& .rdrStaticRange": {
+              borderColor: `${theme.palette.divider}!important`,
+              ...(isSmallScreen
+                ? {
+                    flex: "1 1 33%!important",
+                    minWidth: 0,
+                    boxSizing: "border-box",
+                  }
                 : {}),
             },
             ...(isSmallScreen
               ? {
                   "& .rdrStaticRanges": {
                     display: "flex",
+                    flexDirection: "row",
                     flexWrap: "wrap",
                   },
-                  "& .rdrStaticRange": { flex: "1 1 33%" },
+                  "& .rdrInputRanges": {
+                    display: "flex",
+                    flexDirection: "row",
+                    padding: "4px 0!important",
+                  },
+                  "& .rdrInputRange": {
+                    flex: "1 1 50%",
+                    minWidth: 0,
+                    padding: "4px 8px!important",
+                  },
                   "& .rdrMonth": {
                     width: "min(27.667em, calc(100vw - 48px))!important",
                   },
                 }
               : {}),
-            "& .rdrStaticRange": {
-              borderColor: `${theme.palette.divider}!important`,
-            },
             "& .rdrStaticRangeSelected > .rdrStaticRangeLabel": {
               fontWeight: "700!important",
               backgroundColor: `${alpha(theme.palette.primary.main, 0.1)}!important`,
@@ -485,6 +680,13 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
             },
             "& .rdrStaticRangeLabel": {
               backgroundColor: "transparent !important",
+              ...(isSmallScreen
+                ? {
+                    padding: "8px 6px!important",
+                    textAlign: "center" as const,
+                    whiteSpace: "nowrap" as const,
+                  }
+                : {}),
             },
             "& .rdrStaticRangeLabel:hover": {
               backgroundColor: `${alpha(theme.palette.primary.main, 0.15)}!important`,
@@ -574,7 +776,12 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
 
             {(mode === "single" || mode === "range") && (
               <DateRange
-                ranges={pending}
+                key={calendarKey}
+                ranges={displayRanges}
+                ariaLabels={{
+                  prevButton: "Previous month",
+                  nextButton: "Next month",
+                }}
                 onChange={handleChange}
                 moveRangeOnFirstSelection={false}
                 preventSnapRefocus
@@ -593,7 +800,19 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
             )}
 
             {mode === "month-year" && (
-              <Stack direction="column" p={2} spacing={2}>
+              <Stack
+                direction="column"
+                p={2}
+                spacing={2}
+                sx={{
+                  // Explicit width: min-content popover sizing otherwise
+                  // squeezes the grids until month names overlap.
+                  width: isSmallScreen
+                    ? "min(340px, calc(100vw - 16px))"
+                    : 560,
+                  boxSizing: "border-box",
+                }}
+              >
                 <Typography variant="h6">
                   {labels?.selectMonthYear ?? "Select Month and Year"}
                 </Typography>
@@ -601,8 +820,10 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
                   <Box
                     sx={{
                       p: 1,
+                      flex: "1.4 1 0",
+                      minWidth: 0,
                       display: "grid",
-                      gridTemplateColumns: "repeat(3, 1fr)",
+                      gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
                       gap: 1,
                     }}
                   >
@@ -611,11 +832,26 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
                         key={m}
                         size="small"
                         disabled={monthYearDisabled(selectedYear, i)}
-                        aria-pressed={selectedMonth === i}
+                        aria-pressed={hasPendingSelection && selectedMonth === i}
                         onClick={() => selectMonthYear(selectedYear, i)}
-                        color={selectedMonth === i ? "primary" : "inherit"}
-                        variant={selectedMonth === i ? "contained" : "text"}
-                        sx={{ fontWeight: selectedMonth === i ? 600 : 400 }}
+                        color={
+                          hasPendingSelection && selectedMonth === i
+                            ? "primary"
+                            : "inherit"
+                        }
+                        variant={
+                          hasPendingSelection && selectedMonth === i
+                            ? "contained"
+                            : "text"
+                        }
+                        sx={{
+                          minWidth: 0,
+                          px: 0.5,
+                          fontWeight:
+                            hasPendingSelection && selectedMonth === i
+                              ? 600
+                              : 400,
+                        }}
                       >
                         {m}
                       </Button>
@@ -624,8 +860,10 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
                   <Box
                     sx={{
                       p: 1,
+                      flex: "1 1 0",
+                      minWidth: 0,
                       display: "grid",
-                      gridTemplateColumns: "repeat(3, 1fr)",
+                      gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
                       gap: 1,
                     }}
                   >
@@ -634,11 +872,26 @@ export function XubsDatePicker(props: XubsDatePickerProps) {
                         key={y}
                         size="small"
                         disabled={monthYearDisabled(y, selectedMonth)}
-                        aria-pressed={selectedYear === y}
+                        aria-pressed={hasPendingSelection && selectedYear === y}
                         onClick={() => selectMonthYear(y, selectedMonth)}
-                        color={selectedYear === y ? "primary" : "inherit"}
-                        variant={selectedYear === y ? "contained" : "text"}
-                        sx={{ fontWeight: selectedYear === y ? 600 : 400 }}
+                        color={
+                          hasPendingSelection && selectedYear === y
+                            ? "primary"
+                            : "inherit"
+                        }
+                        variant={
+                          hasPendingSelection && selectedYear === y
+                            ? "contained"
+                            : "text"
+                        }
+                        sx={{
+                          minWidth: 0,
+                          px: 0.5,
+                          fontWeight:
+                            hasPendingSelection && selectedYear === y
+                              ? 600
+                              : 400,
+                        }}
                       >
                         {y}
                       </Button>
