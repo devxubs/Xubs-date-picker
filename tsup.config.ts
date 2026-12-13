@@ -6,7 +6,7 @@ export default defineConfig({
   dts: true,
   treeshake: true,
   splitting: false,
-  sourcemap: true,
+  sourcemap: false,
   clean: true,
   // Peer dependencies and runtime dependencies stay external.
   external: ["react", "react-dom", "@mui/material", "react-date-range", "date-fns"],

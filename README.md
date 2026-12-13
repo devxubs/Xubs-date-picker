@@ -173,6 +173,16 @@ The input is a read-only text field with `aria-haspopup="dialog"` and
 a labelled dialog; Escape discards the pending selection. Month/year jump
 controls are real menus, and month-year choices expose `aria-pressed`.
 
+The calendar uses a roving tabindex: exactly one day is in the Tab order
+(the focused day, else the selection start, else today, else the first
+enabled day). Arrow keys move focus by one day (Left/Right) or one week
+(Up/Down), skipping disabled days; Home and End jump to the first and last
+enabled day of the visible month. Arrow-key navigation stays within the
+visible month — use the previous/next buttons or the month/year menus to
+change months. Enter or Space selects the focused day. Each day exposes a
+full-date `aria-label` (for example "13 December 2026, selected") instead of
+a bare day number.
+
 ## Notes
 
 - Next.js App Router: the bundle carries a `"use client"` directive, so you

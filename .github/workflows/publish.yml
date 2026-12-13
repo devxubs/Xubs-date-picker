@@ -1,0 +1,32 @@
+name: Publish
+
+# Manual only: publishing is always an explicit owner action.
+# Uses npm Trusted Publishing (OIDC) — no NPM_TOKEN secret.
+# Configure the trusted publisher on npmjs.com for package
+# "xubs-date-picker": organization/user "devxubs", repository
+# "Xubs-date-picker", workflow filename "publish.yml",
+# allowed action "npm publish". No environment is used.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - run: npm --version
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm publish --provenance --access public
